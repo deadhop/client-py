@@ -46,7 +46,8 @@ The workflow checks that the tag matches both version strings, runs the checks, 
 sdist and wheel, installs the wheel in a fresh venv, then uploads to PyPI. A version already on
 PyPI cannot be uploaded again: bump the version to retry a release that got as far as PyPI.
 
-After the first release, add the PyPI badge to the README:
+After the first release, change the README's install line to `pip install deadhop-client`, and
+add the PyPI badge:
 
 ```md
 [![PyPI](https://img.shields.io/pypi/v/deadhop-client?style=for-the-badge)](https://pypi.org/project/deadhop-client/)

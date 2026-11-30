@@ -23,8 +23,11 @@ the Python sibling of [`@deadhop/client`](https://github.com/deadhop/js/tree/mai
 and has no UI: show the invoice with the JavaScript components, or your own page.
 
 ```sh
-pip install deadhop-client
+pip install "git+https://github.com/deadhop/client-py@main"
 ```
+
+Not on PyPI yet: until the first release (`pip install deadhop-client`), install from this
+repository.
 
 Python 3.11 or later, on Linux, macOS and Windows. The Nostr cryptography comes from
 [`nostr-sdk`](https://pypi.org/project/nostr-sdk/) (prebuilt wheels, no compiler needed).
@@ -59,9 +62,9 @@ asyncio.run(main())
 Create one `Deadhop` per process. It connects on first use, keeps one connection, and tries
 again on the next call after a failure. It is also an async context manager.
 
-**Who signs.** Leave out `secret_key` and each `Deadhop` makes a throwaway key: a guest, who can
-create invoices only if the service allows public invoicing, and mines the proof of work it
-asks for first (about 0.6 s on one core of a laptop at the service's default of 20 bits). Pass an `nsec` (or hex) whose
+**Who signs.** Leave out `secret_key` and each `Deadhop` makes a throwaway key: a guest. A guest can create
+invoices only if the service allows public invoicing, and first mines the proof of work it asks
+for (about 0.6 s on one core of a laptop at the service's default of 20 bits). Pass an `nsec` (or hex) whose
 public key is in the service's operators (`DEADHOP_ADMINS`) to skip the work. **An operator key
 can also manage the service:** keep it in your server's secrets. See
 [Give your backend a key](https://deadhop.run/docs/integrate-backend.html#give-your-backend-a-key).
