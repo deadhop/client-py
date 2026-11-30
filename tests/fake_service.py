@@ -70,6 +70,7 @@ class FakeService:
         self.pubkey = self.keys.public_key().to_hex()
         self.requests: list[tuple[dict[str, Any], nostr_sdk.Event]] = []
         self.clients: set[ServerConnection] = set()
+        self.connections = 0
         self.subs: dict[ServerConnection, tuple[str, dict[str, Any]]] = {}
         self.refuse: str | None = None
         self.answer_with: Callable[[dict[str, Any], nostr_sdk.Event], list[str]] | None = None
@@ -89,6 +90,7 @@ class FakeService:
 
     async def _handle(self, ws: ServerConnection) -> None:
         self.clients.add(ws)
+        self.connections += 1
         try:
             async for raw in ws:
                 msg = json.loads(raw)

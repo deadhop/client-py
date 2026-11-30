@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from typing import Any
 
 import nostr_sdk
 import pytest
 
 from deadhop_client import ApiError, Deadhop
-from tests.fake_service import FakeService, info, invoice, tool_result
+from tests.fake_service import FakeService, info, invoice, settle, tool_result
 
 
 @pytest.fixture
@@ -258,3 +260,57 @@ def test_nsec_and_hex_secret_give_the_same_key() -> None:
     a = Deadhop("01" * 32, ["wss://r.example.com"], secret_key=keys.secret_key().to_bech32())
     b = Deadhop("01" * 32, ["wss://r.example.com"], secret_key=keys.secret_key().to_hex().upper())
     assert a.pubkey == b.pubkey == keys.public_key().to_hex()
+
+
+def test_a_server_key_off_the_curve_is_refused() -> None:
+    # 64 hex characters, but x = 2^256 - 1 is no point's x coordinate.
+    with pytest.raises(ValueError, match="server key"):
+        Deadhop("ff" * 32, ["wss://relay.example.com"])
+
+
+async def test_a_failed_connect_is_forgotten_even_when_its_caller_gave_up(service: FakeService) -> None:
+    service.answer_with = lambda m, ev: []
+    d = client(service, connect_timeout=0.3)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(d.info(), 0.05)
+    await asyncio.sleep(0.5)  # the abandoned connect times out on its own
+    service.answer_with = None
+    assert (await d.info()).name == "deadhop"
+    await d.close()
+
+
+async def test_concurrent_calls_after_a_dropped_relay_reconnect_once(service: FakeService) -> None:
+    service.tools["get_invoice"] = tool_result(invoice())
+    async with client(service) as d:
+        await d.info()
+        for ws in list(service.clients):
+            await ws.close()
+        await settle()
+        before = service.connections
+        got = await asyncio.gather(*(d.get_invoice(invoice()["id"]) for _ in range(20)))
+        assert {i.id for i in got} == {invoice()["id"]}
+        assert service.connections == before + 1
+
+
+async def test_a_hanging_relay_does_not_slow_calls_down(service: FakeService) -> None:
+    # Accepts TCP connections and never answers the websocket handshake.
+    held: list[asyncio.StreamWriter] = []
+
+    async def hold(_: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        held.append(w)  # keep the connection open, silent
+
+    hang = await asyncio.start_server(hold, "127.0.0.1", 0)
+    port = hang.sockets[0].getsockname()[1]
+    service.tools["get_invoice"] = tool_result(invoice())
+    d = Deadhop(service.pubkey, [service.url, f"ws://127.0.0.1:{port}"], connect_timeout=2, call_timeout=2)
+    try:
+        await d.info()
+        start = time.monotonic()
+        for _ in range(3):
+            await d.get_invoice(invoice()["id"])
+        assert time.monotonic() - start < 1.0
+    finally:
+        await d.close()
+        for w in held:
+            w.close()
+        hang.close()

@@ -51,6 +51,8 @@ class _Relay:
         self._ws: ClientConnection | None = None
         self._reader: asyncio.Task[None] | None = None
         self._acks: dict[str, asyncio.Future[tuple[bool, str]]] = {}
+        # One (re)connect at a time: two would each replace the other's socket.
+        self.lock = asyncio.Lock()
 
     @property
     def is_open(self) -> bool:
@@ -123,6 +125,7 @@ class Transport:
         self._seen: OrderedDict[str, None] = OrderedDict()
         self._next_id = 0
         self._publish_timeout = publish_timeout
+        self._redial: asyncio.Task[None] | None = None
 
     @property
     def pubkey(self) -> str:
@@ -141,13 +144,31 @@ class Transport:
         filters = [{"kinds": [GIFT_WRAP_KIND, EPHEMERAL_GIFT_WRAP_KIND], "#p": [self._me], "since": since}]
 
         async def one(relay: _Relay) -> None:
-            with contextlib.suppress(Exception):
-                await relay.close()
-                await relay.open("deadhop", filters, timeout)
+            async with relay.lock:
+                if relay.is_open:
+                    return
+                with contextlib.suppress(Exception):
+                    await relay.close()
+                    await relay.open("deadhop", filters, timeout)
 
         await asyncio.gather(*(one(r) for r in self._relays if not r.is_open))
 
+    async def _ensure_relays(self) -> None:
+        """Reconnect closed relays. While another relay is open, do it in the
+        background, so one unreachable relay does not slow every call down."""
+        if all(r.is_open for r in self._relays):
+            return
+        if any(r.is_open for r in self._relays):
+            if self._redial is None or self._redial.done():
+                self._redial = asyncio.create_task(self._connect_closed(self._publish_timeout))
+            return
+        await self._connect_closed(self._publish_timeout)
+
     async def close(self) -> None:
+        if self._redial is not None:
+            self._redial.cancel()
+            with contextlib.suppress(BaseException):
+                await self._redial
         await asyncio.gather(*(r.close() for r in self._relays))
         for fut in self._pending.values():
             if not fut.done():
@@ -200,7 +221,7 @@ class Transport:
             .tags([nostr_sdk.Tag.parse(["p", self._server_hex])])
             .finalize(eph)
         )
-        await self._connect_closed(self._publish_timeout)
+        await self._ensure_relays()
         open_relays = [r for r in self._relays if r.is_open]
         if not open_relays:
             raise ApiError("network", "no relay could be reached")

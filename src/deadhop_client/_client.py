@@ -60,6 +60,16 @@ class Deadhop:
         """
         self.config: ServiceConfig = parse_config(server_pubkey, relays)
         self._keys = nostr_sdk.Keys.generate() if secret_key is None else parse_secret(secret_key)
+        try:
+            # A hex key that is not a point on the curve: nothing can be encrypted to it.
+            nostr_sdk.nip44_encrypt(
+                self._keys.secret_key(),
+                nostr_sdk.PublicKey.parse(self.config.server_pubkey),
+                "x",
+                nostr_sdk.Nip44Version.V2,
+            )
+        except nostr_sdk.NostrSdkError:
+            raise ValueError("Invalid deadhop service config: the server key is not a valid public key.") from None
         self._connect_timeout = connect_timeout
         self._call_timeout = call_timeout
         self._max_pow_bits = max_pow_bits
@@ -106,14 +116,14 @@ class Deadhop:
     async def _current(self) -> _Session:
         if self._session is None:
             self._session = asyncio.ensure_future(self._open())
-        task = self._session
-        try:
-            return await asyncio.shield(task)
-        except Exception:
-            # A failed attempt is not remembered: the next call tries again.
-            if self._session is task:
-                self._session = None
-            raise
+            self._session.add_done_callback(self._forget_failure)
+        return await asyncio.shield(self._session)
+
+    def _forget_failure(self, task: asyncio.Task[_Session]) -> None:
+        # A failed attempt is not remembered, even when its caller stopped
+        # waiting: the next call tries again.
+        if self._session is task and (task.cancelled() or task.exception() is not None):
+            self._session = None
 
     async def _tool(self, transport: Transport, name: str, args: dict[str, Any], timeout: float, bits: int = 0) -> Any:
         async def with_work(ev: nostr_sdk.UnsignedEvent) -> nostr_sdk.UnsignedEvent:
