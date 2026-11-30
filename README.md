@@ -36,20 +36,22 @@ import asyncio, os
 from deadhop_client import Deadhop
 
 deadhop = Deadhop(
-    server_pubkey=os.environ["DEADHOP_SERVER_PUBKEY"],   # hex, npub or nprofile
+    server_pubkey=os.environ["DEADHOP_SERVER_PUBKEY"],  # hex, npub or nprofile
     relays=os.environ["DEADHOP_RELAYS"].split(","),
-    secret_key=os.environ["DEADHOP_BACKEND_NSEC"],      # an operator key: no proof of work
+    secret_key=os.environ["DEADHOP_BACKEND_NSEC"],  # an operator key: no proof of work
 )
+
 
 async def main() -> None:
     invoice = await deadhop.create_invoice(21_000, memo="Order 42")
-    print(invoice.bip21)                                  # bitcoin:bcrt1q…?amount=0.00021000
+    print(invoice.bip21)  # bitcoin:bcrt1q…?amount=0.00021000
 
     # …later, before you ship:
     paid = await deadhop.get_invoice(invoice.id)
     if paid.status == "confirmed" and paid.amount_sat == 21_000:
         print("ship it")
     await deadhop.close()
+
 
 asyncio.run(main())
 ```
@@ -88,7 +90,7 @@ try:
     await deadhop.create_invoice(500)
 except ApiError as e:
     if e.code == "invalid_params":
-        print(e.message)   # The service rejected the request as invalid. (amount_sat must be between …)
+        print(e.message)  # The service rejected the request as invalid. (amount_sat must be between …)
 ```
 
 | Code | Meaning |
