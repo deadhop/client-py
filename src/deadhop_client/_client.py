@@ -81,7 +81,9 @@ class Deadhop:
         transport = Transport(self._keys, self.config)
         try:
             async with asyncio.timeout(self._connect_timeout):
-                await transport.open(self._connect_timeout)
+                # Half the budget for the relays, so an unreachable relay is reported
+                # as a network error rather than the service's silence.
+                await transport.open(min(10.0, self._connect_timeout / 2))
                 await transport.request(
                     "initialize",
                     {

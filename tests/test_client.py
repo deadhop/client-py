@@ -193,7 +193,7 @@ async def test_a_relay_refusal_is_a_network_error(service: FakeService) -> None:
 
 
 async def test_no_relay_is_a_network_error_and_is_not_remembered(service: FakeService) -> None:
-    d = Deadhop(service.pubkey, ["ws://127.0.0.1:1"], connect_timeout=2)
+    d = Deadhop(service.pubkey, ["ws://127.0.0.1:1"], connect_timeout=8)
     with pytest.raises(ApiError) as e:
         await d.info()
     assert e.value.code == "network"

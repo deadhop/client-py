@@ -8,7 +8,7 @@ import pytest
 from deadhop_client import ApiError, leading_zero_bits, parse_config, parse_info, parse_invoice
 from deadhop_client._errors import from_rpc_error
 
-VECTORS = json.loads((Path(__file__).parent / "vectors.json").read_text())
+VECTORS = json.loads((Path(__file__).parent / "vectors.json").read_text(encoding="utf-8"))
 
 
 @pytest.mark.parametrize("case", VECTORS["config"], ids=lambda c: c["name"])
