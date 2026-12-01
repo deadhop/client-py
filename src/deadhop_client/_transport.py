@@ -7,6 +7,11 @@ forward without storing. The reply comes back the same way. It is accepted only
 when the event inside decrypts, carries a valid signature by the service's key,
 and names the request's event id in an ``e`` tag. Anyone can publish a wrap
 addressed to us, so without these checks a stranger could answer for the service.
+
+A relay may ask for NIP-42 authentication (``["AUTH", challenge]``) before it
+delivers events addressed to a key. The client answers with a kind 22242 event
+signed by its own key, the one replies are addressed to, and only when asked:
+relays that never send a challenge work as before.
 """
 
 from __future__ import annotations
@@ -30,6 +35,7 @@ CTXVM_KIND = 25910
 """ContextVM request and response event kind."""
 GIFT_WRAP_KIND = 1059
 EPHEMERAL_GIFT_WRAP_KIND = 21059
+AUTH_KIND = 22242
 _MAX_MESSAGE = 1024 * 1024
 _SEEN_LIMIT = 4096
 
@@ -53,6 +59,14 @@ class _Relay:
         self._acks: dict[str, asyncio.Future[tuple[bool, str]]] = {}
         # One (re)connect at a time: two would each replace the other's socket.
         self.lock = asyncio.Lock()
+        # Per connection: the subscription, to send again after an auth-required
+        # CLOSED, and the authentication state (reset on every connect).
+        self._req = ""
+        self._subscription = ""
+        self._challenge: str | None = None
+        self._answered: set[str] = set()
+        self._closed_for_auth = False
+        self._resubscribed = False
 
     @property
     def is_open(self) -> bool:
@@ -60,7 +74,13 @@ class _Relay:
 
     async def open(self, subscription: str, filters: list[dict[str, Any]], timeout: float) -> None:
         self._ws = await websockets.connect(self.url, open_timeout=timeout, max_size=2 * _MAX_MESSAGE)
-        await self._ws.send(_json(["REQ", subscription, *filters]))
+        self._req = _json(["REQ", subscription, *filters])
+        self._subscription = subscription
+        self._challenge = None
+        self._answered = set()
+        self._closed_for_auth = False
+        self._resubscribed = False
+        await self._ws.send(self._req)
         self._reader = asyncio.create_task(self._read())
 
     async def _read(self) -> None:
@@ -79,6 +99,22 @@ class _Relay:
                     ack = self._acks.pop(msg[1], None)
                     if ack is not None and not ack.done():
                         ack.set_result((msg[2] is True, str(msg[3])))
+                elif msg[0] == "AUTH" and len(msg) >= 2 and isinstance(msg[1], str):
+                    self._challenge = msg[1]
+                    await self._authenticate()
+                    if self._closed_for_auth:
+                        await self._resubscribe()
+                elif (
+                    msg[0] == "CLOSED"
+                    and len(msg) >= 3
+                    and msg[1] == self._subscription
+                    and str(msg[2]).startswith("auth-required:")
+                ):
+                    # Without a challenge yet, wait for one before asking again.
+                    self._closed_for_auth = True
+                    if self._challenge is not None:
+                        await self._authenticate()
+                        await self._resubscribe()
         except websockets.ConnectionClosed:
             pass
         finally:
@@ -86,6 +122,24 @@ class _Relay:
                 if not ack.done():
                     ack.set_result((False, "connection closed"))
             self._acks.clear()
+
+    async def _authenticate(self) -> None:
+        """Answer the latest challenge, once: a relay that refuses it says so in an OK we ignore."""
+        assert self._ws is not None
+        challenge = self._challenge
+        if challenge is None or challenge in self._answered:
+            return
+        self._answered.add(challenge)
+        await self._ws.send(_json(["AUTH", self._transport._auth_event(self.url, challenge)]))
+
+    async def _resubscribe(self) -> None:
+        """Send the subscription again after an auth-required CLOSED, once per connection."""
+        assert self._ws is not None
+        self._closed_for_auth = False
+        if self._resubscribed:
+            return
+        self._resubscribed = True
+        await self._ws.send(self._req)
 
     async def publish(self, event_json: str, event_id: str) -> tuple[bool, str]:
         if not self.is_open:
@@ -207,6 +261,16 @@ class Transport:
                 return
 
     # ── Outgoing ─────────────────────────────────────────────────────────
+
+    def _auth_event(self, relay_url: str, challenge: str) -> dict[str, Any]:
+        """A NIP-42 answer to ``challenge``, signed by our own key: replies are addressed to it."""
+        event = (
+            nostr_sdk.EventBuilder(nostr_sdk.Kind(AUTH_KIND), "")
+            .tags([nostr_sdk.Tag.parse(["relay", relay_url]), nostr_sdk.Tag.parse(["challenge", challenge])])
+            .finalize(self._keys)
+        )
+        value: dict[str, Any] = json.loads(event.as_json())
+        return value
 
     def _unsigned(self, message: dict[str, Any]) -> nostr_sdk.UnsignedEvent:
         builder = nostr_sdk.EventBuilder(nostr_sdk.Kind(CTXVM_KIND), _json(message))

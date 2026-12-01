@@ -314,3 +314,73 @@ async def test_a_hanging_relay_does_not_slow_calls_down(service: FakeService) ->
         for w in held:
             w.close()
         hang.close()
+
+
+# ── NIP-42 ───────────────────────────────────────────────────────────────
+
+
+def auth_tags(raw: dict[str, Any]) -> dict[str, str]:
+    return {t[0]: t[1] for t in raw["tags"]}
+
+
+async def test_answers_auth_with_its_own_key_and_gets_held_replies(service: FakeService) -> None:
+    service.auth = True
+    service.tools["get_invoice"] = tool_result(invoice())
+    async with client(service) as d:
+        assert (await d.info()).name == "deadhop"
+        assert len(service.auths) == 1
+        raw = service.auths[0]
+        assert nostr_sdk.Event.from_json(json.dumps(raw)).verify()
+        assert raw["kind"] == 22242 and raw["content"] == ""
+        assert raw["pubkey"] == d.pubkey
+        assert auth_tags(raw) == {"relay": service.url, "challenge": next(iter(service.challenges.values()))}
+        assert all(ev.author().to_hex() == d.pubkey for _, ev in service.requests)
+        # A new connection gets a new challenge, answered again.
+        for ws in list(service.clients):
+            await ws.close()
+        await settle()
+        await d.get_invoice(invoice()["id"])
+        assert len(service.auths) == 2
+        assert auth_tags(service.auths[1])["challenge"] != auth_tags(service.auths[0])["challenge"]
+        assert len(service.reqs) == 2
+
+
+async def test_a_relay_that_never_asks_gets_no_auth(service: FakeService) -> None:
+    async with client(service) as d:
+        assert (await d.info()).name == "deadhop"
+    assert service.auths == []
+    assert len(service.reqs) == 1
+
+
+async def test_auth_required_closed_resubscribes_once_after_answering(service: FakeService) -> None:
+    # The relay closes the first REQ before it has sent its challenge.
+    service.auth = True
+    service.challenge_after_req = True
+    service.close_unauthed = "once"
+    async with client(service) as d:
+        assert (await d.info()).name == "deadhop"
+        assert len(service.auths) == 1
+        assert auth_tags(service.auths[0])["challenge"] == next(iter(service.challenges.values()))
+        assert [r for _, r in service.reqs] == [service.reqs[0][1]] * 2
+
+
+async def test_auth_required_closed_after_answering_resubscribes_without_signing_again(
+    service: FakeService,
+) -> None:
+    service.auth = True
+    service.close_unauthed = "once"
+    async with client(service) as d:
+        assert (await d.info()).name == "deadhop"
+        assert len(service.auths) == 1
+        assert len(service.reqs) == 2
+
+
+async def test_auth_required_closed_does_not_loop(service: FakeService) -> None:
+    service.auth = True
+    service.close_unauthed = "always"
+    async with client(service) as d:
+        with pytest.raises(ApiError) as e:
+            await d.info()
+        assert e.value.code == "timeout"
+        assert len(service.auths) == 1
+        assert len(service.reqs) == 2

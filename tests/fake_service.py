@@ -1,13 +1,18 @@
 """A relay and a deadhop service in one process, for the transport tests.
 
-The relay is a real websocket server speaking NIP-01. The service unwraps each
-request like the real one does and answers with whatever the test asks for.
+The relay is a real websocket server speaking NIP-01, and NIP-42 when ``auth`` is
+set: it then sends a challenge on connect and holds events for a subscription
+until the connection authenticates as the subscribed key, like deadhop-relay.
+The service unwraps each request like the real one does and answers with
+whatever the test asks for.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -75,6 +80,21 @@ class FakeService:
         self.refuse: str | None = None
         self.answer_with: Callable[[dict[str, Any], nostr_sdk.Event], list[str]] | None = None
         self.tools: dict[str, Any] = {"get_info": tool_result(info()), "create_invoice": tool_result(invoice())}
+        # NIP-42. ``auth``: challenge on connect and hold events until AUTH.
+        # ``challenge_after_req``: challenge only once a REQ arrived. ``close_unauthed``:
+        # answer with CLOSED auth-required the first REQ of an unauthenticated
+        # connection ("once"), or every REQ, authenticated or not ("always").
+        self.auth = False
+        self.challenge_after_req = False
+        self.close_unauthed: str | None = None
+        self.auths: list[dict[str, Any]] = []
+        self.reqs: list[tuple[int, str]] = []
+        self.challenges: dict[ServerConnection, str] = {}
+        self.authed: dict[ServerConnection, str] = {}
+        self.held: dict[ServerConnection, list[dict[str, Any]]] = {}
+        # The last filter asked for on each connection, even when its REQ was
+        # closed: events for it wait in ``held``, as a relay stores them.
+        self.wanted: dict[ServerConnection, dict[str, Any]] = {}
 
     async def __aenter__(self) -> FakeService:
         self._server = await serve(self._handle, "127.0.0.1", 0)
@@ -88,15 +108,39 @@ class FakeService:
 
     # The relay ─────────────────────────────────────────────────────────
 
+    async def _challenge(self, ws: ServerConnection) -> None:
+        challenge = os.urandom(16).hex()
+        self.challenges[ws] = challenge
+        await ws.send(json.dumps(["AUTH", challenge]))
+
     async def _handle(self, ws: ServerConnection) -> None:
         self.clients.add(ws)
         self.connections += 1
+        conn = self.connections
         try:
+            if self.auth and not self.challenge_after_req:
+                await self._challenge(ws)
             async for raw in ws:
                 msg = json.loads(raw)
                 if msg[0] == "REQ":
+                    self.reqs.append((conn, raw))
+                    self.wanted[ws] = msg[2]
+                    first = len([c for c, _ in self.reqs if c == conn]) == 1
+                    if self.auth and (
+                        self.close_unauthed == "always"
+                        or (self.close_unauthed == "once" and first and ws not in self.authed)
+                    ):
+                        await ws.send(json.dumps(["CLOSED", msg[1], "auth-required: authenticate first"]))
+                        if self.challenge_after_req and ws not in self.challenges:
+                            await self._challenge(ws)
+                        continue
                     self.subs[ws] = (msg[1], msg[2])
+                    if self.auth and self.challenge_after_req and ws not in self.challenges:
+                        await self._challenge(ws)
                     await ws.send(json.dumps(["EOSE", msg[1]]))
+                    await self._flush(ws)
+                elif msg[0] == "AUTH":
+                    await self._auth(ws, msg[1])
                 elif msg[0] == "EVENT":
                     ev = msg[1]
                     if self.refuse is not None:
@@ -107,13 +151,45 @@ class FakeService:
         finally:
             self.clients.discard(ws)
             self.subs.pop(ws, None)
+            self.authed.pop(ws, None)
+            self.held.pop(ws, None)
+            self.wanted.pop(ws, None)
+
+    async def _auth(self, ws: ServerConnection, raw: dict[str, Any]) -> None:
+        self.auths.append(raw)
+        ev = nostr_sdk.Event.from_json(json.dumps(raw))
+        tags = [t.to_vec() for t in ev.tags()]
+        ok = (
+            ev.verify()
+            and ev.kind().as_u16() == 22242
+            and ["relay", self.url] in tags
+            and ["challenge", self.challenges.get(ws)] in tags
+            and abs(ev.created_at().as_secs() - time.time()) < 600
+        )
+        await ws.send(json.dumps(["OK", raw["id"], ok, "" if ok else "invalid: bad auth"]))
+        if not ok:
+            return
+        self.authed[ws] = ev.author().to_hex()
+        await self._flush(ws)
+
+    async def _flush(self, ws: ServerConnection) -> None:
+        for held in self.held.pop(ws, []):
+            await self._deliver(ws, held)
+
+    async def _deliver(self, ws: ServerConnection, ev: dict[str, Any]) -> None:
+        sub = self.subs.get(ws)
+        p = [t[1] for t in ev["tags"] if t[0] == "p"]
+        if sub is None or (self.auth and self.authed.get(ws) not in p):
+            self.held.setdefault(ws, []).append(ev)
+            return
+        await ws.send(json.dumps(["EVENT", sub[0], ev]))
 
     async def broadcast(self, event_json: str) -> None:
         ev = json.loads(event_json)
-        for ws, (sub, flt) in list(self.subs.items()):
+        for ws, flt in list(self.wanted.items()):
             p = [t[1] for t in ev["tags"] if t[0] == "p"]
             if ev["kind"] in flt.get("kinds", []) and any(x in flt.get("#p", []) for x in p):
-                await ws.send(json.dumps(["EVENT", sub, ev]))
+                await self._deliver(ws, ev)
 
     # The service ───────────────────────────────────────────────────────
 
