@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import threading
+import time
 
 import nostr_sdk
+
+from ._challenge import token_bytes
+from ._errors import ApiError
 
 MAX_POW_BITS = 28
 """Most work the client attempts by default. Each bit doubles the time."""
@@ -58,3 +64,51 @@ async def mine(event: nostr_sdk.UnsignedEvent, bits: int, max_bits: int = MAX_PO
     ):
         raise PowError("The miner returned an event without the required work.")
     return mined
+
+
+_SLICE = 8192
+"""Hashes between checks for a stop or the deadline."""
+
+
+def _search(token: bytes, bits: int, stop: threading.Event, deadline: float | None) -> int | None:
+    """The first nonce from 0 up with ``bits`` (at most 32) of work on ``token``, or ``None`` when stopped."""
+    base = hashlib.sha256(token)
+    shift = 32 - bits
+    start = 0
+    while True:
+        for n in range(start, start + _SLICE):
+            h = base.copy()
+            h.update(n.to_bytes(8, "big"))
+            if int.from_bytes(h.digest()[:4], "big") >> shift == 0:
+                return n
+        start += _SLICE
+        if stop.is_set() or (deadline is not None and time.monotonic() >= deadline):
+            return None
+
+
+async def solve_work(token: str, bits: int, *, deadline: float | None = None) -> str:
+    """Find a nonce that makes SHA-256(token bytes ‖ nonce as 8 big-endian bytes) start with ``bits`` zero bits.
+
+    Returns the nonce as ``create_invoice``'s ``challenge.nonce`` takes it: lowercase hex.
+    Runs in a worker thread, on one core. A thread cannot be cancelled, so it stops at
+    its next check when the awaiting task is cancelled, or at ``deadline`` (a
+    :func:`time.monotonic` value).
+
+    :raises ApiError: ``pow_failed`` for more than ``MAX_POW_BITS`` bits, a malformed
+        token, or a deadline passed before the work was done.
+    """
+    if isinstance(bits, bool) or not isinstance(bits, int) or not 0 <= bits <= MAX_POW_BITS:
+        raise ApiError("pow_failed", f"The service asks for {bits} bits of work; this client stops at {MAX_POW_BITS}.")
+    try:
+        data = token_bytes(token)
+    except ValueError as e:
+        raise ApiError("pow_failed", str(e)) from None
+    stop = threading.Event()
+    try:
+        nonce = await asyncio.to_thread(_search, data, bits, stop, deadline)
+    finally:
+        # Cancelled, or finished: either way the thread must not go on.
+        stop.set()
+    if nonce is None:
+        raise ApiError("pow_failed", "The work was not done before the deadline.")
+    return f"{nonce:x}"

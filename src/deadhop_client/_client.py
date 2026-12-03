@@ -4,18 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from typing import Any
 
 import nostr_sdk
 
+from ._challenge import Challenge, ChallengeAnswer
 from ._config import ServiceConfig, parse_config, parse_secret
 from ._errors import ApiError
 from ._models import Invoice, InvoiceStatus, ServiceInfo, parse_info, parse_invoice
-from ._pow import MAX_POW_BITS, PowError, mine
+from ._pow import MAX_POW_BITS, PowError, mine, solve_work
 from ._transport import Transport
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
+
+OnChallenge = Callable[[Challenge], Awaitable[ChallengeAnswer | None]]
+"""Answers a spam check: returns the answer to send, or ``None`` to give up (``ApiError('capacity')``)."""
+
+MAX_CHALLENGE_RETRIES = 2
+"""Answers ``create_invoice`` sends per call, a check after an answer included."""
 
 CONNECT_TIMEOUT = 20.0
 """Seconds connecting waits for the service to answer before giving up."""
@@ -48,6 +55,7 @@ class Deadhop:
         connect_timeout: float = CONNECT_TIMEOUT,
         call_timeout: float = CALL_TIMEOUT,
         max_pow_bits: int = MAX_POW_BITS,
+        on_challenge: OnChallenge | None = None,
         client_name: str = "deadhop-client-py",
     ) -> None:
         """
@@ -56,6 +64,9 @@ class Deadhop:
         :param secret_key: Who signs requests, as an ``nsec`` or hex. Leave it out for a
             throwaway key (a guest, who must do proof of work to create invoices). An
             operator key creates invoices without proof of work.
+        :param max_pow_bits: Most proof of work done for a request or a spam check.
+        :param on_challenge: Answers spam checks (see :meth:`create_invoice`). Without it, the
+            client does the work of a check itself when it allows that.
         :raises ValueError: if the config or the secret key is unusable.
         """
         self.config: ServiceConfig = parse_config(server_pubkey, relays)
@@ -73,6 +84,7 @@ class Deadhop:
         self._connect_timeout = connect_timeout
         self._call_timeout = call_timeout
         self._max_pow_bits = max_pow_bits
+        self._on_challenge = on_challenge
         self._client_name = client_name
         self._session: asyncio.Task[_Session] | None = None
 
@@ -149,12 +161,28 @@ class Deadhop:
         """The service's name, network, limits and the proof of work it asks of this key."""
         return (await self._current()).info
 
-    async def create_invoice(self, amount_sat: int, memo: str | None = None, expiry_secs: int | None = None) -> Invoice:
+    async def create_invoice(
+        self,
+        amount_sat: int,
+        memo: str | None = None,
+        expiry_secs: int | None = None,
+        *,
+        on_challenge: OnChallenge | None = None,
+    ) -> Invoice:
         """Create an invoice. A guest key mines the proof of work the service asks for first.
+
+        While the service sees spam it may answer with a check (``ApiError('capacity')``
+        with a ``challenge``). ``on_challenge`` (this call's, else the client's) is then
+        given the check and returns the answer to send, or ``None`` to give up. Without
+        one, the client does the check's work itself when the service offers that route
+        and asks for at most ``max_pow_bits``. Either way the request is sent again with
+        the answer, at most ``MAX_CHALLENGE_RETRIES`` times; when it cannot be answered,
+        the ``capacity`` error is raised with its ``challenge``.
 
         :param amount_sat: Amount in satoshis.
         :param memo: Shown to whoever pays; up to 200 characters.
         :param expiry_secs: Lifetime in seconds (default and maximum are set by the service).
+        :param on_challenge: Answers spam checks for this call.
         """
         session = await self._current()
         args: dict[str, Any] = {"amount_sat": amount_sat}
@@ -164,11 +192,33 @@ class Deadhop:
             args["expiry_secs"] = expiry_secs
         # Operators are exempt from proof of work.
         bits = 0 if session.info.is_admin else session.info.pow_bits
-        invoice = parse_invoice(await self._tool(session.transport, "create_invoice", args, self._call_timeout, bits))
+        hook = on_challenge or self._on_challenge
+        sent = dict(args)
+        for attempt in range(MAX_CHALLENGE_RETRIES + 1):
+            try:
+                result = await self._tool(session.transport, "create_invoice", sent, self._call_timeout, bits)
+                break
+            except ApiError as e:
+                if e.challenge is None or attempt == MAX_CHALLENGE_RETRIES:
+                    raise
+                error, challenge = e, e.challenge
+            answer = await self._answer(challenge, hook)
+            if answer is None:
+                raise error
+            # A fresh request (and proof of work) with the answer.
+            sent = {**args, "challenge": answer.to_json()}
+        invoice = parse_invoice(result)
         # Never report an answer about another amount as this invoice.
         if invoice.amount_sat != amount_sat:
             raise ApiError("bad_response")
         return invoice
+
+    async def _answer(self, challenge: Challenge, hook: OnChallenge | None) -> ChallengeAnswer | None:
+        if hook is not None:
+            return await hook(challenge)
+        if challenge.work_bits is None or challenge.work_bits > self._max_pow_bits:
+            return None
+        return ChallengeAnswer(challenge.token, await solve_work(challenge.token, challenge.work_bits))
 
     async def get_invoice(self, invoice_id: str) -> Invoice:
         """Look an invoice up by id. Works for any key: the id is the capability."""

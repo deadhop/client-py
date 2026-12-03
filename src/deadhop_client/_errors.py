@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Literal, get_args
 
+from ._challenge import Challenge, parse_challenge
+
 ErrorCode = Literal[
     "invalid_params",
     "unauthorized",
@@ -44,9 +46,13 @@ class ApiError(Exception):
     """A failed call, with a stable ``code`` and a message fit to show to people."""
 
     code: ErrorCode
+    challenge: Challenge | None
+    """With ``capacity`` only: the spam check that lets this request through. ``None`` when
+    the service is simply busy, or sent a check this client does not understand."""
 
-    def __init__(self, code: ErrorCode, detail: str | None = None) -> None:
+    def __init__(self, code: ErrorCode, detail: str | None = None, challenge: Challenge | None = None) -> None:
         self.code = code
+        self.challenge = challenge
         super().__init__(f"{_MESSAGES[code]} ({detail})" if detail else _MESSAGES[code])
 
     @property
@@ -73,6 +79,11 @@ def from_rpc_error(error: object) -> ApiError:
     code = data.get("code") if isinstance(data, dict) else None
     if code == "invalid_params":
         return ApiError("invalid_params", _reason(error.get("message") if isinstance(error, dict) else None))
+    if code == "capacity":
+        # Anything but a well-formed check leaves a plain ``capacity``.
+        return ApiError(
+            "capacity", challenge=parse_challenge(data.get("challenge") if isinstance(data, dict) else None)
+        )
     if isinstance(code, str) and code in _SERVER_CODES:
         return ApiError(code)  # type: ignore[arg-type]
     return ApiError("network")
