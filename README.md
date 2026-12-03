@@ -101,11 +101,50 @@ except ApiError as e:
 | `unauthorized` | This key may not do that (is it in `DEADHOP_ADMINS`?) |
 | `invalid_params` | The request was refused as invalid (amount out of range, bad id) |
 | `not_found` | No such invoice |
-| `rate_limited`, `capacity`, `paused` | Try again later, or the operator stopped invoicing |
+| `rate_limited`, `capacity`, `paused` | Try again later, or the operator stopped invoicing. A `capacity` error may carry a spam check (`e.challenge`): see below |
 | `pow_rejected`, `pow_failed` | The proof of work was refused (check the clock), or the service asks for more than `max_pow_bits` |
 | `timeout`, `network` | The service did not answer on these relays |
 | `bad_response` | The answer failed validation and was discarded |
 | `internal` | The service had an internal error |
+
+## Spam checks
+
+While a service sees invoice spam, it asks keys without a recent pass to pass a check before
+`create_invoice` goes through: the call fails with `capacity` and a `challenge`. A check has
+two routes, and the service may offer either or both:
+
+- **Work**: find a nonce that gives SHA-256 of the challenge's token and the nonce
+  `challenge.work_bits` leading zero bits (16 to 28). No person needed.
+- **Puzzle**: a small picture for a person to read (`challenge.puzzle`: type the characters,
+  turn it upright, pick the odd tiles, count the shapes), with a little work on top.
+
+`create_invoice` handles this for you. With no hook, it does the work route itself when the
+service offers it and asks for at most `max_pow_bits` (a fraction of a second at 20 bits on
+one core of a laptop, a minute or two at 28; it runs in a thread and stops when the call is
+cancelled), then sends the request again. A passed check lets the key create invoices for a while (`pass_secs`,
+`pass_invoices`). Pass `on_challenge` to decide yourself, for example to show a puzzle to the
+person paying:
+
+```python
+from deadhop_client import Challenge, ChallengeAnswer, normalise_answer, solve_work
+
+
+async def answer(check: Challenge) -> ChallengeAnswer | None:
+    if check.puzzle is None:
+        return None  # give up: create_invoice raises ApiError("capacity") with e.challenge
+    raw = await ask_the_person(check.puzzle)  # yours: draw check.puzzle.image.levels()
+    nonce = await solve_work(check.token, check.puzzle.work_bits)
+    return ChallengeAnswer(check.token, nonce, normalise_answer(check.puzzle.kind, raw))
+
+
+invoice = await deadhop.create_invoice(21_000, on_challenge=answer)  # or Deadhop(..., on_challenge=answer)
+```
+
+The hook gets every check and is the only route when set: return the answer, or `None` to
+give up. `create_invoice` answers at most twice per call (a wrong or late answer brings a new
+check, `challenge.retry`); after that, or when it cannot answer, it raises the `capacity`
+error with `e.challenge` set. A check that is not exactly the expected format is ignored, and
+the error is a plain `capacity`. An operator key is never checked.
 
 `await deadhop.info()` returns the service's limits (`min_amount_sat`, `max_amount_sat`,
 `max_expiry_secs`, …) and the proof of work it asks of your key.
@@ -114,15 +153,18 @@ except ApiError as e:
 
 | Name | What it is |
 | --- | --- |
-| `Deadhop(server_pubkey, relays, *, secret_key=None, connect_timeout=20, call_timeout=60, max_pow_bits=28)` | One service. Raises `ValueError` for an unusable key or relay list |
+| `Deadhop(server_pubkey, relays, *, secret_key=None, connect_timeout=20, call_timeout=60, max_pow_bits=28, on_challenge=None)` | One service. Raises `ValueError` for an unusable key or relay list |
 | `info()` | `ServiceInfo`: name, network, limits, `pow_bits`, `is_admin` |
-| `create_invoice(amount_sat, memo=None, expiry_secs=None)` | A new `Invoice` |
+| `create_invoice(amount_sat, memo=None, expiry_secs=None, *, on_challenge=None)` | A new `Invoice`, after any spam check |
 | `get_invoice(invoice_id)` | The invoice now. Any key can read any invoice: the id is the capability |
 | `wait_for_invoice(invoice_id, until=("confirmed", "expired"), *, interval=5, timeout=None)` | Polls until the status is in `until` |
 | `call_tool(name, arguments)` | Any other tool, such as the operator tools, unvalidated |
 | `close()` | Closes the relay connections; the next call opens them again |
 | `Invoice`, `ServiceInfo` | Frozen dataclasses of what the service reported |
-| `ApiError`, `ERROR_CODES` | Every failure, with its `code` |
+| `ApiError`, `ERROR_CODES` | Every failure, with its `code` (and `challenge`, for a spam check) |
+| `Challenge`, `Puzzle`, `Bitmap`, `ChallengeAnswer`, `OnChallenge` | A spam check, its puzzle and pictures, and the answer a hook returns |
+| `solve_work(token, bits, *, deadline=None)` | The work of a check: the nonce, as lowercase hex. Stops when cancelled or at `deadline` (a `time.monotonic()` value) |
+| `normalise_answer(kind, raw)`, `parse_challenge`, `challenge_work_bits` | A puzzle answer as the service compares it; the checks behind the client |
 | `parse_invoice`, `parse_info`, `parse_config`, `normalize_pubkey`, `uri_matches` | The checks behind the client, for your own use |
 
 ## What is checked
@@ -138,7 +180,7 @@ asked for:
   the relay's challenge with its own key, the one replies are addressed to. A relay that
   delivers replies only to their recipient, like deadhop's own, can then send them to you and
   to no one else. Relays that do not ask work as before.
-- **What it says.** Invoices and service info must have exactly the expected fields, in range.
+- **What it says.** Invoices, service info and spam checks must have exactly the expected fields, in range.
   The `bip21` URI must pay exactly the invoice's address and amount, and an answer must be about
   the invoice id or amount you asked for.
 
