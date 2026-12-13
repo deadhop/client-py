@@ -16,6 +16,10 @@ from your Python backend.
 
 </div>
 
+> **Beta.** deadhop and this client are beta software, and there could be bugs. They have only been tested with
+> small amounts: start small, with sums you can afford to lose. Known problems are in the
+> [open issues](https://github.com/deadhop/client-py/issues); please report anything else you find.
+
 A deadhop service has no web address. Your code reaches it through Nostr relays, with nothing
 but the service's public key and a relay it listens on. This package handles that connection,
 the proof of work a public invoice needs, and checking every answer before you see it. It is
