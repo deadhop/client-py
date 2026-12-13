@@ -9,3 +9,12 @@ build/
 .mypy_cache/
 .ruff_cache/
 .coverage
+
+# Local configuration and signing material
+.env
+.env.*
+!.env.example
+*.local
+*.local.*
+*.key
+*.nsec
