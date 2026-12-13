@@ -24,14 +24,14 @@ A deadhop service has no web address. Your code reaches it through Nostr relays,
 but the service's public key and a relay it listens on. This package handles that connection,
 the proof of work a public invoice needs, and checking every answer before you see it. It is
 the Python sibling of [`@deadhop/client`](https://github.com/deadhop/js/tree/main/packages/client)
-and has no UI: show the invoice with the JavaScript components, or your own page.
+and has no UI. Show the invoice with the JavaScript components, or on your own page.
 
 ```sh
 pip install "git+https://github.com/deadhop/client-py@main"
 ```
 
-Not on PyPI yet: until the first release (`pip install deadhop-client`), install from this
-repository.
+The package is not on PyPI yet. Until the first release (`pip install deadhop-client`), install
+it from this repository.
 
 Python 3.11 or later, on Linux, macOS and Windows. The Nostr cryptography comes from
 [`nostr-sdk`](https://pypi.org/project/nostr-sdk/) (prebuilt wheels, no compiler needed).
@@ -66,21 +66,23 @@ asyncio.run(main())
 Create one `Deadhop` per process. It connects on first use, keeps one connection, and tries
 again on the next call after a failure. It is also an async context manager.
 
-**Who signs.** Leave out `secret_key` and each `Deadhop` makes a throwaway key: a guest. A guest can create
-invoices only if the service allows public invoicing, and first mines the proof of work it asks
-for (about 0.6 s on one core of a laptop at the service's default of 20 bits). Pass an `nsec` (or hex) whose
-public key is in the service's operators (`DEADHOP_ADMINS`) to skip the work. **An operator key
-can also manage the service:** keep it in your server's secrets. See
+### Who signs
+
+Leave out `secret_key` and each `Deadhop` makes a throwaway key, which makes it a guest. A guest
+can create invoices only if the service allows public invoicing, and it first mines the work the
+service asks for (about 0.6 s on one core of a laptop at the service's default of 20 bits). Pass
+an `nsec` (or hex) whose public key is in the service's operators (`DEADHOP_ADMINS`) to skip the
+work. An operator key can also manage the service, so keep it in your server's secrets. See
 [Give your backend a key](https://deadhop.run/docs/integrate-backend.html#give-your-backend-a-key).
 
 ## Check before you fulfil
 
-- `detected` means the payment was seen, not that it is final: an unconfirmed payment can still
-  disappear. Wait for `confirmed`.
-- An `expired` invoice can still become `confirmed`: the service keeps watching for late
-  payments.
-- Check the amount too, when someone else created the invoice.
-- There are no webhooks. Poll `get_invoice`, or wait in a background task:
+`detected` means the payment has been seen. It is not final yet, and an unconfirmed payment can
+still disappear, so wait for `confirmed`. An `expired` invoice can still become `confirmed`,
+because the service keeps watching for late payments. When someone else created the invoice,
+check the amount too.
+
+There are no webhooks. Poll `get_invoice`, or wait in a background task:
 
 ```python
 invoice = await deadhop.wait_for_invoice(invoice_id, until=("confirmed",), interval=10, timeout=3600)
@@ -114,13 +116,13 @@ except ApiError as e:
 ## Spam checks
 
 While a service sees invoice spam, it asks keys without a recent pass to pass a check before
-`create_invoice` goes through: the call fails with `capacity` and a `challenge`. A check has
-two routes, and the service may offer either or both:
+`create_invoice` goes through. The call then fails with `capacity` and a `challenge`. A check has
+two routes, and the service may offer either or both.
 
-- **Work**: find a nonce that gives SHA-256 of the challenge's token and the nonce
-  `challenge.work_bits` leading zero bits (16 to 28). No person needed.
-- **Puzzle**: a small picture for a person to read (`challenge.puzzle`: type the characters,
-  turn it upright, pick the odd tiles, count the shapes), with a little work on top.
+The work route needs no person. The client finds a nonce that gives SHA-256 of the challenge's
+token and the nonce `challenge.work_bits` leading zero bits (16 to 28). The puzzle route is a
+small picture for a person to read (`challenge.puzzle`), with a little work on top. The person
+types the characters, turns the picture upright, picks the odd tiles or counts the shapes.
 
 `create_invoice` handles this for you. With no hook, it does the work route itself when the
 service offers it and asks for at most `max_pow_bits` (a fraction of a second at 20 bits on
@@ -144,14 +146,14 @@ async def answer(check: Challenge) -> ChallengeAnswer | None:
 invoice = await deadhop.create_invoice(21_000, on_challenge=answer)  # or Deadhop(..., on_challenge=answer)
 ```
 
-The hook gets every check and is the only route when set: return the answer, or `None` to
+The hook gets every check and is the only route when set. It returns the answer, or `None` to
 give up. `create_invoice` answers at most twice per call (a wrong or late answer brings a new
 check, `challenge.retry`); after that, or when it cannot answer, it raises the `capacity`
 error with `e.challenge` set. A check that is not exactly the expected format is ignored, and
 the error is a plain `capacity`. An operator key is never checked.
 
 `await deadhop.info()` returns the service's limits (`min_amount_sat`, `max_amount_sat`,
-`max_expiry_secs`, …) and the proof of work it asks of your key.
+`max_expiry_secs`, …) and how much proof of work it asks of your key.
 
 ## API
 
@@ -174,26 +176,28 @@ the error is a plain `capacity`. An operator key is never checked.
 ## What is checked
 
 The client refuses an answer before you see it when it is not the service's or not what you
-asked for:
+asked for.
 
-- **Who answered.** Anyone can publish an event to your key on a relay. Replies arrive
-  encrypted (NIP-44) in a gift wrap signed by a throwaway key, so the wrap proves nothing. The
-  client reads a reply only when the event inside is signed by the service's key and names
-  your request; it ignores everything else.
-- **Who may read the replies.** When a relay asks for NIP-42 authentication, the client signs
-  the relay's challenge with its own key, the one replies are addressed to. A relay that
-  delivers replies only to their recipient, like deadhop's own, can then send them to you and
-  to no one else. Relays that do not ask work as before.
-- **What it says.** Invoices, service info and spam checks must have exactly the expected fields, in range.
-  The `bip21` URI must pay exactly the invoice's address and amount, and an answer must be about
-  the invoice id or amount you asked for.
+It checks who answered. Anyone can publish an event to your key on a relay. Replies arrive
+encrypted (NIP-44) in a gift wrap signed by a throwaway key, so the wrap proves nothing. The
+client reads a reply only when the event inside is signed by the service's key and names your
+request, and it ignores everything else.
 
-These are the same rules as the JavaScript client's: both are tested against one set of cases
+It limits who may read the replies. When a relay asks for NIP-42 authentication, the client signs
+the relay's challenge with its own key, the one replies are addressed to. A relay that delivers
+replies only to their recipient, like deadhop's own, can then send them to you and to no one
+else. Relays that do not ask work as before.
+
+It checks what the answer says. Invoices, service info and spam checks must have exactly the
+expected fields, in range. The `bip21` URI must pay exactly the invoice's address and amount, and
+an answer must be about the invoice id or amount you asked for.
+
+The JavaScript client follows the same rules, and both are tested against one set of cases
 (`tests/vectors.json`, generated from `@deadhop/client`).
 
 ## Develop
 
-Requirements: Python 3.11+ and [`just`](https://github.com/casey/just).
+You need Python 3.11+ and [`just`](https://github.com/casey/just).
 
 ```sh
 python -m venv .venv && . .venv/bin/activate
@@ -224,7 +228,8 @@ just e2e
 └── RELEASING.md          versions, tags, and the PyPI setup
 ```
 
-Releases go to PyPI from a `vX.Y.Z` tag, with trusted publishing: see [RELEASING.md](RELEASING.md).
+Releases go to PyPI from a `vX.Y.Z` tag, with trusted publishing. [RELEASING.md](RELEASING.md)
+has the steps.
 
 ## Contributing
 

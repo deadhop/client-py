@@ -26,3 +26,7 @@ package:
 # End to end against a running service (see tests/test_e2e.py for the variables)
 e2e:
     pytest -q -m e2e tests/test_e2e.py -rs
+
+# The prose gate CI runs (needs qc: cargo install --locked --git https://github.com/deadhop/qc --tag v0.1.0)
+prose:
+    qc prose
